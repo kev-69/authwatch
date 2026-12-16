@@ -23,31 +23,47 @@ npm run replay -- --source nginx --output summary access.log.gz
 cp .env.example .env
 npm run db:up        # Postgres 17 on 127.0.0.1:5432
 npm run db:migrate
+
+# Ingest: parse, detect, store. Detections go to stdout, the run summary to stderr
+npm run ingest -- --source ssh --year 2015 data/loghub/OpenSSH_2k.log
+npm run ingest -- --source ssh --dry-run --bf-threshold 10 --bf-window 300 auth.log   # tune without a database
+
+# Investigate an IP: activity summary, accounts tried, detections, timeline
+npm run timeline -- --ip 183.62.140.253 --from 2015-12-10T10:00Z --to 2015-12-10T12:00Z --limit 50
 ```
 
 Sample data: `curl -L -o data/loghub/OpenSSH_2k.log https://raw.githubusercontent.com/logpai/loghub/master/OpenSSH/OpenSSH_2k.log` (`data/` is gitignored).
 
-### Replay options
+### Options
+
+`replay`, `ingest` and `timeline` all accept `--help`. The parser flags are shared:
 
 | Flag | Meaning |
 |---|---|
 | `--source ssh\|nginx\|waf` | Which parser to use |
 | `--year YYYY` | Year of the first line of a BSD-syslog file, which has no year. Default: the current year. Dec → Jan rolls over automatically. |
 | `--tz Zone` | IANA zone the syslog file was written in, such as `Africa/Accra`. Default: `UTC`. |
-| `--output ndjson\|summary` | `summary` suppresses the events and prints only the report |
-| `--show-errors N` | How many unparsed lines to print as samples (default 10) |
+| `--output ndjson\|summary` | replay: `summary` suppresses the events and prints only the report |
+| `--show-errors N` | replay: how many unparsed lines to print as samples (default 10) |
+| `--bf-threshold N`, `--bf-window SEC` | ingest: brute-force threshold, default 5 failures in 60s |
+| `--http-login-path REGEX` | ingest: also count POSTs to matching paths that return 401/403 as failed logins |
+| `--dry-run` | ingest: run detectors without writing to the database |
 
 ## Layout
 
 ```
-src/events/schema.ts     normalized event schema (one shape for every source)
-src/parsers/ssh-auth.ts  OpenSSH auth.log: BSD syslog and ISO timestamps, sshd and sshd-session
-src/parsers/nginx.ts     nginx combined/common access log
-src/parsers/time.ts      time zone conversion, syslog year inference
-src/ingest/reader.ts     streaming line reader (file, .gz, stdin) with backpressure
-src/cli/replay.ts        replay a file through a parser, with a coverage report
-src/storage/migrate.ts   forward-only SQL migration runner
-migrations/              schema: daily range-partitioned `events` table
+src/events/schema.ts            normalized event schema (one shape for every source)
+src/parsers/ssh-auth.ts         OpenSSH auth.log: BSD syslog and ISO timestamps, sshd and sshd-session
+src/parsers/nginx.ts            nginx combined/common access log
+src/parsers/time.ts             time zone conversion, syslog year inference
+src/ingest/reader.ts            streaming line reader (file, .gz, stdin) with backpressure
+src/ingest/pipeline.ts          lines -> parser -> detectors -> sinks
+src/algorithms/sliding-window.ts  keyed event-time sliding window counter
+src/detectors/brute-force.ts    brute force and success-after-brute-force
+src/storage/postgres.ts         migrations, COPY event writer, detection writer
+src/storage/queries.ts          IP investigation queries
+src/cli/                        replay, ingest, timeline commands
+migrations/                     daily-partitioned events, detections
 ```
 
 ## Design notes
@@ -56,12 +72,15 @@ migrations/              schema: daily range-partitioned `events` table
 - **Event time, not processing time.** `ts` comes from the log line. Detectors will use the event time too, so replaying a file always produces the same alerts. That makes tests and threshold tuning repeatable.
 - **`count`.** syslog collapses duplicates into `message repeated N times: [...]`. A parser that ignores this undercounts brute-force attempts.
 - **Overlapping SSH events.** One bad password usually produces `Failed password`, a `pam_unix ... authentication failure` and often an `Invalid user` line. Brute-force detection should count only `auth.login` with outcome `failure`.
+- **Brute force fires once per burst.** The key is (IP, user). A detection fires when failures in the window reach the threshold, then stays quiet until the count drops back below it. In the LogHub sample, one IP makes 286 attempts and produces a single detection. A login that succeeds while its key is over the threshold raises `brute_force_success` (critical).
+- **Detections are not alerts.** `detections` stores raw rule matches. Grouping, cooldown and notification come later (week 5).
+- **Ingest is not idempotent.** Ingesting the same file twice stores its events twice. Reset with `npm run db:down -- -v`.
 - **No default partition.** If a default partition holds rows for a day, creating that day's partition later fails. The ingester calls `ensure_event_partitions(from, to)` before inserting each batch.
 
 ## Roadmap
 
 - [x] Week 1: event schema, SSH and nginx parsers, replay CLI, migrations
-- [ ] Week 2: batched writes to Postgres (COPY), IP timeline query, brute-force detector (sliding window per IP and user)
+- [x] Week 2: batched writes to Postgres (COPY), IP timeline query, brute-force detector (sliding window per IP and user)
 - [ ] Week 3: password spraying (Set, then HyperLogLog), heavy hitters (min-heap, then Count-Min Sketch)
 - [ ] Week 4: EWMA/z-score baselines, impossible travel
 - [ ] Week 5: alerting with dedupe, cooldown, severity, webhook and email; Prometheus metrics
