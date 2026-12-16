@@ -9,22 +9,15 @@
  */
 import { parseArgs } from 'node:util';
 import { readLines } from '../ingest/reader.ts';
-import { createParser, isSource, SOURCES } from '../parsers/index.ts';
-import { assertTimeZone } from '../parsers/time.ts';
+import { makeFail, PARSER_ARG_OPTIONS, PARSER_ARG_USAGE, parserFromArgs, writeStdout as write } from './common.ts';
 
-const USAGE = `usage: replay --source <${SOURCES.join('|')}> [--year YYYY] [--tz Zone] [--output ndjson|summary] [--show-errors N] <file|->`;
-
-function fail(message: string): never {
-  process.stderr.write(`${message}\n${USAGE}\n`);
-  process.exit(2);
-}
+const USAGE = `usage: replay ${PARSER_ARG_USAGE} [--output ndjson|summary] [--show-errors N] <file|->`;
+const fail: (message: string) => never = makeFail(USAGE);
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
-    source: { type: 'string', short: 's' },
-    year: { type: 'string' },
-    tz: { type: 'string', default: 'UTC' },
+    ...PARSER_ARG_OPTIONS,
     output: { type: 'string', default: 'ndjson' },
     'show-errors': { type: 'string', default: '10' },
     help: { type: 'boolean', short: 'h' },
@@ -37,23 +30,9 @@ if (values.help) {
 }
 const file = positionals[0];
 if (!file) fail('missing input file');
-if (!values.source || !isSource(values.source)) fail(`--source must be one of: ${SOURCES.join(', ')}`);
 if (values.output !== 'ndjson' && values.output !== 'summary') fail('--output must be ndjson or summary');
-const year = values.year === undefined ? undefined : Number(values.year);
-if (year !== undefined && !Number.isInteger(year)) fail('--year must be an integer');
 const showErrors = Number(values['show-errors']);
-try {
-  assertTimeZone(values.tz);
-} catch {
-  fail(`unknown time zone: ${values.tz}`);
-}
-
-let parser: ReturnType<typeof createParser>;
-try {
-  parser = createParser(values.source, { timeZone: values.tz, ...(year !== undefined && { year }) });
-} catch (err) {
-  fail((err as Error).message);
-}
+const parser = parserFromArgs(values, fail);
 const emit = values.output === 'ndjson';
 
 const stats = {
@@ -70,17 +49,6 @@ const stats = {
 const bump = (map: Map<string, number>, key: string, by = 1): void => {
   map.set(key, (map.get(key) ?? 0) + by);
 };
-
-// Write to stdout respecting backpressure, so piping into `head` or a slow consumer does not buffer everything.
-async function write(chunk: string): Promise<void> {
-  if (!process.stdout.write(chunk)) {
-    await new Promise<void>((resolve) => process.stdout.once('drain', resolve));
-  }
-}
-process.stdout.on('error', (err: NodeJS.ErrnoException) => {
-  if (err.code === 'EPIPE') process.exit(0);
-  throw err;
-});
 
 const started = performance.now();
 for await (const line of readLines(file)) {
