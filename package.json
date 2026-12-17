@@ -17,7 +17,8 @@
     "test": "node --env-file-if-exists=.env --test \"test/**/*.test.ts\"",
     "typecheck": "tsc",
     "bench:distinct": "node --expose-gc bench/distinct.ts",
-    "bench:hh": "node --expose-gc --max-old-space-size=4096 bench/heavy-hitters.ts"
+    "bench:hh": "node --expose-gc --max-old-space-size=4096 bench/heavy-hitters.ts",
+    "bench:baseline": "node bench/baseline.ts"
   },
   "dependencies": {
     "maxmind": "^5.1.1",
