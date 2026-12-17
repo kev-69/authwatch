@@ -28,6 +28,10 @@ npm run db:migrate
 npm run ingest -- --source ssh --year 2015 data/loghub/OpenSSH_2k.log
 npm run ingest -- --source ssh --dry-run --bf-threshold 10 --bf-window 300 auth.log   # tune without a database
 
+# Benchmarks: exact structures vs sketches (memory, speed, accuracy)
+npm run bench:distinct
+npm run bench:hh
+
 # Investigate an IP: activity summary, accounts tried, detections, timeline
 npm run timeline -- --ip 183.62.140.253 --from 2015-12-10T10:00Z --to 2015-12-10T12:00Z --limit 50
 ```
@@ -47,6 +51,10 @@ Sample data: `curl -L -o data/loghub/OpenSSH_2k.log https://raw.githubuserconten
 | `--show-errors N` | replay: how many unparsed lines to print as samples (default 10) |
 | `--bf-threshold N`, `--bf-window SEC` | ingest: brute-force threshold, default 5 failures in 60s |
 | `--http-login-path REGEX` | ingest: also count POSTs to matching paths that return 401/403 as failed logins |
+| `--spray-threshold N`, `--spray-window SEC` | ingest: password spraying, default 10 distinct usernames in 600s |
+| `--distinct exact\|hll`, `--hll-precision P` | ingest: count distinct usernames exactly (default) or with HyperLogLog |
+| `--hh-k N`, `--hh-window SEC`, `--hh-min N` | ingest: heavy hitters, default top 10 per 60s with at least 600 events |
+| `--hh-mode exact\|cms` | ingest: count per-IP events exactly (default) or with a Count-Min Sketch |
 | `--dry-run` | ingest: run detectors without writing to the database |
 
 ## Layout
@@ -59,11 +67,18 @@ src/parsers/time.ts             time zone conversion, syslog year inference
 src/ingest/reader.ts            streaming line reader (file, .gz, stdin) with backpressure
 src/ingest/pipeline.ts          lines -> parser -> detectors -> sinks
 src/algorithms/sliding-window.ts  keyed event-time sliding window counter
+src/algorithms/distinct-window.ts distinct counts per key over a window: exact Map or bucketed HyperLogLog
+src/algorithms/hyperloglog.ts   HyperLogLog
+src/algorithms/count-min-sketch.ts Count-Min Sketch with conservative update
+src/algorithms/min-heap.ts      indexed min-heap and exact top-K
 src/detectors/brute-force.ts    brute force and success-after-brute-force
+src/detectors/password-spraying.ts password spraying and success-after-spraying
+src/detectors/heavy-hitters.ts  top-K talkers per tumbling window
 src/storage/postgres.ts         migrations, COPY event writer, detection writer
 src/storage/queries.ts          IP investigation queries
 src/cli/                        replay, ingest, timeline commands
 migrations/                     daily-partitioned events, detections
+bench/                          benchmarks and deterministic synthetic data
 ```
 
 ## Design notes
@@ -73,6 +88,9 @@ migrations/                     daily-partitioned events, detections
 - **`count`.** syslog collapses duplicates into `message repeated N times: [...]`. A parser that ignores this undercounts brute-force attempts.
 - **Overlapping SSH events.** One bad password usually produces `Failed password`, a `pam_unix ... authentication failure` and often an `Invalid user` line. Brute-force detection should count only `auth.login` with outcome `failure`.
 - **Brute force fires once per burst.** The key is (IP, user). A detection fires when failures in the window reach the threshold, then stays quiet until the count drops back below it. In the LogHub sample, one IP makes 286 attempts and produces a single detection. A login that succeeds while its key is over the threshold raises `brute_force_success` (critical).
+- **Password spraying counts distinct usernames per IP.** Spraying tries one or two passwords on many accounts to stay under lockout limits, so per-account counts stay low. On the LogHub sample it flags 3 IPs, and exact and HyperLogLog counting agree.
+- **Exact by default, sketches where they pay off (measured).** With about 20 usernames per IP, the exact Map uses 3x less memory than HyperLogLog and is 4x faster. With 20,000 distinct paths per IP, HyperLogLog uses about 260x less memory (87.5 MiB vs 335 KiB). The crossover is roughly 60 to 100 distinct items per key. Run `npm run bench:distinct`.
+- **Count-Min Sketch rows use independent hashes.** The common "h1 + i x h2" shortcut made items collide in every row at once on narrow tables. In the benchmark, small IPs inherited a top talker's count, and the top-10 error was 172,520 against a 20,000 bound. Independent seeded hashes fixed it; a regression test guards it.
 - **Detections are not alerts.** `detections` stores raw rule matches. Grouping, cooldown and notification come later (week 5).
 - **Ingest is not idempotent.** Ingesting the same file twice stores its events twice. Reset with `npm run db:down -- -v`.
 - **No default partition.** If a default partition holds rows for a day, creating that day's partition later fails. The ingester calls `ensure_event_partitions(from, to)` before inserting each batch.
@@ -81,7 +99,7 @@ migrations/                     daily-partitioned events, detections
 
 - [x] Week 1: event schema, SSH and nginx parsers, replay CLI, migrations
 - [x] Week 2: batched writes to Postgres (COPY), IP timeline query, brute-force detector (sliding window per IP and user)
-- [ ] Week 3: password spraying (Set, then HyperLogLog), heavy hitters (min-heap, then Count-Min Sketch)
+- [x] Week 3: password spraying (Set, then HyperLogLog), heavy hitters (min-heap, then Count-Min Sketch)
 - [ ] Week 4: EWMA/z-score baselines, impossible travel
 - [ ] Week 5: alerting with dedupe, cooldown, severity, webhook and email; Prometheus metrics
 - [ ] Week 6: synthetic attack generator, threshold tuning, false-positive rates
