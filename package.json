@@ -15,7 +15,9 @@
     "db:down": "docker compose down",
     "db:migrate": "node --env-file-if-exists=.env src/storage/migrate.ts",
     "test": "node --env-file-if-exists=.env --test \"test/**/*.test.ts\"",
-    "typecheck": "tsc"
+    "typecheck": "tsc",
+    "bench:distinct": "node --expose-gc bench/distinct.ts",
+    "bench:hh": "node --expose-gc --max-old-space-size=4096 bench/heavy-hitters.ts"
   },
   "dependencies": {
     "pg": "^8.23.1",
