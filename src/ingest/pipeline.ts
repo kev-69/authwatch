@@ -64,6 +64,13 @@ export async function runPipeline(opts: PipelineOptions): Promise<PipelineStats>
     }
   }
 
-  for (const detector of opts.detectors) stats.detectorState.set(detector.name, detector.stateSize());
+  for (const detector of opts.detectors) {
+    for (const detection of detector.flush?.() ?? []) {
+      stats.detections += 1;
+      stats.detectionsByRule.set(detection.rule, (stats.detectionsByRule.get(detection.rule) ?? 0) + 1);
+      if (opts.onDetection) await opts.onDetection(detection);
+    }
+    stats.detectorState.set(detector.name, detector.stateSize());
+  }
   return stats;
 }

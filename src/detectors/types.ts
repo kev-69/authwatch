@@ -25,4 +25,6 @@ export interface Detector {
   observe(event: NormalizedEvent): Detection[];
   /** Number of keys of state held, exported as a metric to watch memory. */
   stateSize(): number;
+  /** Called once at the end of the input: windowed detectors report their last, unfinished window. */
+  flush?(): Detection[];
 }
