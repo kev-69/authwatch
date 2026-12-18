@@ -15,5 +15,12 @@ services:
       timeout: 3s
       retries: 30
 
+  # Local SMTP server with a web inbox for trying alert emails: SMTP on 1025, UI on http://localhost:8025
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "127.0.0.1:1025:1025"
+      - "127.0.0.1:8025:8025"
+
 volumes:
   pgdata:

@@ -18,15 +18,19 @@
     "typecheck": "tsc",
     "bench:distinct": "node --expose-gc bench/distinct.ts",
     "bench:hh": "node --expose-gc --max-old-space-size=4096 bench/heavy-hitters.ts",
-    "bench:baseline": "node bench/baseline.ts"
+    "bench:baseline": "node bench/baseline.ts",
+    "webhook:sink": "node --env-file-if-exists=.env src/cli/webhook-sink.ts",
+    "mail:up": "docker compose up -d --wait mailpit"
   },
   "dependencies": {
     "maxmind": "^5.1.1",
+    "nodemailer": "^10.6.7",
     "pg": "^8.23.1",
     "pg-copy-streams": "^7.0.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
+    "@types/nodemailer": "^8.0.2",
     "@types/pg": "^8.23.1",
     "@types/pg-copy-streams": "^1.2.5",
     "typescript": "^7.0.2"
