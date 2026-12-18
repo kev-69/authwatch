@@ -73,7 +73,7 @@ export async function applyMigrations(
  * Postgres text and jsonb cannot hold NUL characters, and attackers do send them
  * (in usernames, URLs, user agents). Replace them instead of failing the whole batch.
  */
-function clean(s: string): string {
+export function clean(s: string): string {
   return s.includes('\0') ? s.replaceAll('\0', '�') : s;
 }
 
@@ -85,7 +85,7 @@ function csvField(value: string | number | null | undefined): string {
 }
 
 /** JSON text that jsonb accepts: JSON.stringify escapes NUL as \u0000, which jsonb rejects. */
-function safeJson(value: unknown): string {
+export function safeJson(value: unknown): string {
   return JSON.stringify(value).replace(/(?<!\\)\\u0000/g, '\\ufffd');
 }
 
@@ -210,13 +210,13 @@ export class DetectionWriter {
     return this.#written;
   }
 
-  async write(d: Detection): Promise<void> {
+  async write(d: Detection, alertId: number | null = null): Promise<void> {
     await this.#pool.query(
-      `INSERT INTO detections (ts, rule, severity, entity, src_ip, username, summary, details)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      `INSERT INTO detections (ts, rule, severity, entity, src_ip, username, summary, details, alert_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
       [
         d.ts, d.rule, d.severity, clean(d.entity), d.srcIp,
-        d.username === null ? null : clean(d.username), clean(d.summary), safeJson(d.details),
+        d.username === null ? null : clean(d.username), clean(d.summary), safeJson(d.details), alertId,
       ],
     );
     this.#written += 1;

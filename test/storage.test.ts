@@ -7,6 +7,9 @@ import { randomBytes } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
 import pg from 'pg';
 import type { NormalizedEvent } from '../src/events/schema.ts';
+import { AlertManager } from '../src/alerts/dedupe.ts';
+import type { Detection } from '../src/detectors/types.ts';
+import { NotificationWriter, PgAlertStore } from '../src/storage/alerts.ts';
 import { applyMigrations, DetectionWriter, encodeEventCsv, EventWriter } from '../src/storage/postgres.ts';
 import { investigateIp } from '../src/storage/queries.ts';
 
@@ -150,5 +153,44 @@ describe('Postgres storage', { skip: reachable ? false : 'Postgres not reachable
     const text = plan.rows.map((r) => r['QUERY PLAN']).join('\n');
     assert.match(text, /events_20151212/);
     assert.doesNotMatch(text, /events_20151210|events_20151213/);
+  });
+
+  it('stores alerts, links detections, and continues an open alert in a later run', async () => {
+    const det = (iso: string, severity: Detection['severity'] = 'high'): Detection => ({
+      rule: 'brute_force', ts: new Date(iso), severity, entity: 'ip=192.0.2.44 user=ro\0ot', srcIp: '192.0.2.44',
+      username: 'ro\0ot', summary: 'burst', details: { failures: 6 },
+    });
+    const run1 = new AlertManager(new PgAlertStore(pool));
+    const first = await run1.process(det('2026-12-18T09:00:00Z'));
+    await new DetectionWriter(pool).write(det('2026-12-18T09:00:00Z'), first.alert.id);
+    assert.equal(first.action, 'opened');
+
+    // A fresh manager (new process) finds the open alert in Postgres instead of opening a duplicate.
+    const run2 = new AlertManager(new PgAlertStore(pool));
+    assert.equal((await run2.process(det('2026-12-18T09:05:00Z'))).action, 'suppressed');
+    const escalated = await run2.process(det('2026-12-18T09:06:00Z', 'critical'));
+    assert.equal(escalated.action, 'escalated');
+    assert.equal(escalated.alert.id, first.alert.id);
+
+    const row = await pool.query(
+      `SELECT severity, detections, notifications, host(src_ip) AS ip, username, last_seen FROM alerts WHERE id = $1`, [first.alert.id],
+    );
+    assert.deepEqual(
+      { ...row.rows[0], last_seen: row.rows[0].last_seen.toISOString() },
+      { severity: 'critical', detections: 3, notifications: 2, ip: '192.0.2.44', username: 'ro\ufffdot', last_seen: '2026-12-18T09:06:00.000Z' },
+    );
+    const linked = await pool.query(`SELECT count(*)::int AS n FROM detections WHERE alert_id = $1`, [first.alert.id]);
+    assert.equal(linked.rows[0].n, 1);
+
+    const log = new NotificationWriter(pool);
+    const m = { kind: 'alert' as const, reason: 'opened' as const, alert: first.alert, suppressedBefore: 0, deliveryId: 'alert-x-1' };
+    await log.write({ channel: 'webhook', message: m, outcome: 'sent', attempts: 2, durationMs: 12.5, error: null });
+    await log.write({ channel: 'webhook', message: { kind: 'group', key: 'ip=192.0.2.44', alerts: [m, m], deliveryId: 'group-1' }, outcome: 'failed', attempts: 4, durationMs: 900, error: 'HTTP 503' });
+    const rows = await pool.query(`SELECT kind, outcome, attempts FROM alert_notifications WHERE alert_id = $1 ORDER BY id`, [first.alert.id]);
+    assert.deepEqual(rows.rows, [
+      { kind: 'alert', outcome: 'sent', attempts: 2 },
+      { kind: 'group', outcome: 'failed', attempts: 4 },
+      { kind: 'group', outcome: 'failed', attempts: 4 },
+    ]);
   });
 });
