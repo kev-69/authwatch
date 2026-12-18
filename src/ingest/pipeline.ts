@@ -6,6 +6,8 @@ export interface PipelineOptions {
   lines: AsyncIterable<string>;
   parser: LineParser;
   detectors: readonly Detector[];
+  /** Called for every line with its parse result (metrics). Synchronous: it runs ~100k times a second. */
+  onLine?: (result: 'event' | 'skip' | 'error') => void;
   /** Awaited per event, so a slow sink slows the reader down (backpressure). */
   onEvent?: (event: NormalizedEvent) => Promise<void> | void;
   onDetection?: (detection: Detection) => Promise<void> | void;
@@ -41,6 +43,7 @@ export async function runPipeline(opts: PipelineOptions): Promise<PipelineStats>
   for await (const line of opts.lines) {
     stats.lines += 1;
     const result = opts.parser.parse(line);
+    opts.onLine?.(result.kind);
     if (result.kind === 'skip') {
       stats.skipped += 1;
       continue;
