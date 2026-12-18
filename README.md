@@ -24,10 +24,19 @@ cp .env.example .env
 npm run db:up        # Postgres 17 on 127.0.0.1:5432
 npm run db:migrate
 
-# Ingest: parse, detect, store. Detections go to stdout, the run summary to stderr
+# Ingest: parse, detect, alert, store. Alert notifications go to stdout, the run summary to stderr
 npm run ingest -- --source ssh --year 2015 data/loghub/OpenSSH_2k.log
 npm run ingest -- --source ssh --dry-run --bf-threshold 10 --bf-window 300 auth.log   # tune without a database
 npm run ingest -- --source ssh --dry-run --geoip data/geo/dbip-city-lite.mmdb auth.log  # adds impossible travel
+
+# Alert delivery: a signed webhook and email (Mailpit catches mail locally at http://localhost:8025)
+npm run mail:up
+AUTHWATCH_WEBHOOK_SECRET=dev npm run webhook:sink -- --port 8787 --fail-rate 0.3   # in another terminal
+AUTHWATCH_WEBHOOK_SECRET=dev SMTP_URL=smtp://localhost:1025 npm run ingest -- --source ssh --year 2015 \
+  --webhook http://127.0.0.1:8787/hook --email-to soc@lab.local data/loghub/OpenSSH_2k.log
+
+# Live: follow a log and expose Prometheus metrics
+tail -F /var/log/auth.log | npm run ingest -- --source ssh --metrics-port 9464 -
 
 # Benchmarks: exact structures vs sketches (memory, speed, accuracy)
 npm run bench:distinct
@@ -68,6 +77,15 @@ GeoIP database for impossible travel (any MaxMind-format City `.mmdb`):
 | `--baseline-min-delta N`, `--no-drops` | ingest: smallest absolute change worth reporting (default 20); don't report traffic drops |
 | `--geoip FILE.mmdb` | ingest: enable impossible travel with this GeoIP City database |
 | `--travel-kmh N`, `--travel-min-km N` | ingest: impossible travel speed and minimum distance, default 1000 km/h and 500 km |
+| `--output alerts\|detections` | ingest: print alert notifications (default) or raw detections on stdout |
+| `--cooldown high=15m,...` | ingest: minimum time between notifications of one alert, per severity. Default critical 5m, high 15m, medium 1h, low 4h |
+| `--resolve-after DURATION` | ingest: an alert with no detections for this long resolves; the next one opens a new alert. Default 1h |
+| `--group-wait D`, `--group-interval D` | ingest: batch notifications per source IP: hold the first for 30s, then send at most every 5m. `0` and `0` turn grouping off |
+| `--webhook URL`, `--webhook-format json\|slack` | ingest: POST notifications; signed with `AUTHWATCH_WEBHOOK_SECRET` when set |
+| `--email-to ADDR,...` | ingest: email notifications through `SMTP_URL`, from `ALERT_EMAIL_FROM` |
+| `--webhook-min-severity S`, `--email-min-severity S` | ingest: lowest severity sent to each channel, default medium and high |
+| `--rate-limit N` | ingest: notifications per minute per channel before the rest are rolled into a digest (default 30, 0 = off). Critical alerts are never held |
+| `--metrics-port PORT`, `--metrics-file FILE` | ingest: serve Prometheus metrics on `/metrics`, or write them to a file at the end of a batch run |
 | `--dry-run` | ingest: run detectors without writing to the database |
 
 ## Layout
@@ -90,10 +108,18 @@ src/detectors/heavy-hitters.ts  top-K talkers per tumbling window
 src/detectors/ewma.ts           EWMA/Holt traffic baseline with z-scores (spikes and drops)
 src/detectors/impossible-travel.ts logins from places too far apart for the time between them
 src/geo/geo.ts                  GeoIP (.mmdb) lookup, haversine distance, non-routable ranges
+src/alerts/cooldown.ts          alert policy: open, escalate, remind or suppress (pure, event time)
+src/alerts/dedupe.ts            alert manager: fingerprints, open alerts in memory, store lookups
+src/alerts/group.ts             notification grouping by source IP (group wait / group interval)
+src/alerts/dispatch.ts          routing by severity, rate limit + digest, delivery queue, retry with backoff
+src/alerts/channels.ts          stdout, webhook (HMAC-signed, Slack format) and email (SMTP) channels
+src/metrics/registry.ts         Prometheus metrics: /metrics server or textfile output
+src/storage/alerts.ts           alerts and notification log in Postgres
+src/cli/webhook-sink.ts         local webhook receiver that verifies signatures, for trying delivery
 src/storage/postgres.ts         migrations, COPY event writer, detection writer
 src/storage/queries.ts          IP investigation queries
 src/cli/                        replay, ingest, timeline commands
-migrations/                     daily-partitioned events, detections
+migrations/                     daily-partitioned events, detections, alerts and notifications
 bench/                          benchmarks and deterministic synthetic data
 ```
 
@@ -109,7 +135,11 @@ bench/                          benchmarks and deterministic synthetic data
 - **Count-Min Sketch rows use independent hashes.** The common "h1 + i x h2" shortcut made items collide in every row at once on narrow tables. In the benchmark, small IPs inherited a top talker's count, and the top-10 error was 172,520 against a 20,000 bound. Independent seeded hashes fixed it; a regression test guards it.
 - **Traffic baselines: every safeguard was measured.** `npm run bench:baseline` replays three days of synthetic diurnal traffic with five labelled incidents. A textbook EWMA with z >= 3 gives 39 false positives and misses the outage. With a sigma floor of sqrt(expected), gap filling, a frozen baseline during anomalies, drops that must last 3 minutes, a Holt trend term and z >= 4, it gives 3 false positives and catches all five. The freeze on its own made things worse (21 -> 27); the trend term and drop persistence fixed that.
 - **Impossible travel is conservative.** It compares consecutive successful logins per user and subtracts both locations' accuracy radii before computing speed. It ignores trips under 500 km and private, CGNAT and other non-routable addresses. VPNs and mobile carriers make GeoIP wrong often enough that this is a signal to review, not proof.
-- **Detections are not alerts.** `detections` stores raw rule matches. Grouping, cooldown and notification come later (week 5).
+- **Detections are not alerts.** A detection is a raw rule match. Detections with the same fingerprint (rule + entity) fold into one alert. An alert notifies when it opens, at once when its severity rises, and otherwise at most once per cooldown, with a count of the repeats held back. In the tests, a source producing one detection every 10 seconds for 48 minutes sends 4 notifications instead of 286.
+- **Alerts use event time; rate limits use wall-clock time.** The alert policy runs on log timestamps, so a replay always makes the same decisions. A detection joins only an alert whose time span covers it: replaying a file into the same database sends nothing. The rate limit protects the receiver, so it runs on the wall clock. Replaying 4 hours of logs takes 50 ms, so a backfill collapses into a few notifications and a digest instead of paging for each one.
+- **Notifications are grouped by source IP.** Brute force, spraying and a traffic spike from one attacker are three alerts but one incident. Like Prometheus Alertmanager, the first notification of a group waits 30 seconds for related alerts, and later ones go out at most every 5 minutes. Critical alerts skip the wait.
+- **Delivery is at least once, and safe to repeat.** Webhooks retry timeouts, 429 and 5xx with exponential backoff and full jitter, and honour `Retry-After`. Each notification carries an `x-authwatch-delivery` id that stays the same across retries, so a receiver can drop duplicates. Requests are signed (`t=<unix>,v1=<HMAC-SHA256 of t.body>`) so the receiver can reject forged or replayed calls. Failures are logged in `alert_notifications`, never thrown into the pipeline.
+- **Metric labels are bounded.** Labels are source, rule, severity, channel and outcome, never an IP or username. Each label value is a separate time series, so an attacker rotating IPs would otherwise blow up Prometheus. Lag is exported as `authwatch_last_event_timestamp_seconds`; compute it with `time() - authwatch_last_event_timestamp_seconds`.
 - **Ingest is not idempotent.** Ingesting the same file twice stores its events twice. Reset with `npm run db:down -- -v`.
 - **No default partition.** If a default partition holds rows for a day, creating that day's partition later fails. The ingester calls `ensure_event_partitions(from, to)` before inserting each batch.
 
@@ -119,6 +149,6 @@ bench/                          benchmarks and deterministic synthetic data
 - [x] Week 2: batched writes to Postgres (COPY), IP timeline query, brute-force detector (sliding window per IP and user)
 - [x] Week 3: password spraying (Set, then HyperLogLog), heavy hitters (min-heap, then Count-Min Sketch)
 - [x] Week 4: EWMA/z-score baselines (spikes and drops per source), impossible travel (GeoIP + haversine)
-- [ ] Week 5: alerting with dedupe, cooldown, severity, webhook and email; Prometheus metrics
+- [x] Week 5: alerting with dedupe, cooldown, severity escalation, grouping, webhook and email delivery; Prometheus metrics
 - [ ] Week 6: synthetic attack generator, threshold tuning, false-positive rates
 - [ ] WAF JSON parser in src/parsers/waf-json.ts (needs a sample of the format)
