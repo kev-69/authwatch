@@ -1,24 +1,35 @@
 /**
- * Ingest a log file: parse, run detectors, store events and detections in Postgres.
+ * Ingest a log file: parse, run detectors, fold detections into alerts, notify, and store
+ * events, detections, alerts and notifications in Postgres.
  *
  *   npm run ingest -- --source ssh --year 2015 data/loghub/OpenSSH_2k.log
  *   npm run ingest -- --source ssh --dry-run --bf-threshold 10 --bf-window 300 auth.log
  *   npm run ingest -- --source nginx --dry-run --hh-mode cms --hh-min 300 access.log
  *   npm run ingest -- --source ssh --dry-run --geoip data/geo/dbip-city-lite.mmdb auth.log
+ *   tail -F /var/log/auth.log | npm run ingest -- --source ssh --webhook https://... --metrics-port 9464 -
  *
- * Detections go to stdout as NDJSON; the run summary goes to stderr.
- * --dry-run skips the database, which makes threshold tuning fast.
+ * Alert notifications go to stdout as NDJSON (--output detections prints raw detections instead);
+ * the run summary goes to stderr. --dry-run skips the database, which makes threshold tuning fast.
+ * Secrets come from the environment, never flags (flags show up in `ps`):
+ *   AUTHWATCH_WEBHOOK_SECRET, SMTP_URL, ALERT_EMAIL_FROM.
  */
 import { parseArgs } from 'node:util';
+import { emailChannel, stdoutChannel, webhookChannel } from '../alerts/channels.ts';
+import { isSeverity, parseCooldowns, parseDuration, POLICY_DEFAULTS, type AlertPolicy } from '../alerts/cooldown.ts';
+import { AlertManager, MemoryAlertStore } from '../alerts/dedupe.ts';
+import { type AlertMessage, Dispatcher, type GroupMessage, type Route } from '../alerts/dispatch.ts';
+import { GROUP_DEFAULTS, NotificationGrouper } from '../alerts/group.ts';
 import { createBruteForceDetector } from '../detectors/brute-force.ts';
 import { createEwmaDetector, EWMA_DEFAULTS } from '../detectors/ewma.ts';
 import { createImpossibleTravelDetector, TRAVEL_DEFAULTS } from '../detectors/impossible-travel.ts';
 import { createHeavyHittersDetector } from '../detectors/heavy-hitters.ts';
 import { createPasswordSprayDetector } from '../detectors/password-spraying.ts';
-import type { Detector } from '../detectors/types.ts';
+import type { Detector, Severity } from '../detectors/types.ts';
 import { type GeoLookup, openMmdb } from '../geo/geo.ts';
 import { runPipeline } from '../ingest/pipeline.ts';
 import { readLines } from '../ingest/reader.ts';
+import { Metrics } from '../metrics/registry.ts';
+import { NotificationWriter, PgAlertStore } from '../storage/alerts.ts';
 import { connectionStringFromEnv, createPool, DetectionWriter, EventWriter } from '../storage/postgres.ts';
 import { makeFail, PARSER_ARG_OPTIONS, PARSER_ARG_USAGE, parserFromArgs, positiveNumber, writeStdout } from './common.ts';
 
@@ -29,6 +40,11 @@ const USAGE = `usage: ingest ${PARSER_ARG_USAGE} [--dry-run] [--batch-size N] [-
          [--no-baseline] [--baseline-bucket SEC] [--baseline-z Z] [--baseline-alpha A]
          [--baseline-warmup N] [--baseline-min-delta N] [--no-drops]
          [--geoip FILE.mmdb] [--travel-kmh N] [--travel-min-km N]
+         [--output alerts|detections] [--cooldown high=15m,...] [--resolve-after DURATION]
+         [--group-wait DURATION] [--group-interval DURATION]
+         [--webhook URL] [--webhook-format json|slack] [--webhook-min-severity S]
+         [--email-to ADDR,...] [--email-min-severity S] [--rate-limit N]
+         [--metrics-port PORT] [--metrics-file FILE]
          <file|->`;
 const fail: (message: string) => never = makeFail(USAGE);
 
@@ -59,6 +75,19 @@ const { values, positionals } = parseArgs({
     geoip: { type: 'string' },
     'travel-kmh': { type: 'string', default: String(TRAVEL_DEFAULTS.maxKmh) },
     'travel-min-km': { type: 'string', default: String(TRAVEL_DEFAULTS.minDistanceKm) },
+    output: { type: 'string', default: 'alerts' },
+    cooldown: { type: 'string', default: '' },
+    'resolve-after': { type: 'string', default: String(POLICY_DEFAULTS.resolveAfterSec) },
+    'group-wait': { type: 'string', default: String(GROUP_DEFAULTS.groupWaitSec) },
+    'group-interval': { type: 'string', default: String(GROUP_DEFAULTS.groupIntervalSec) },
+    webhook: { type: 'string' },
+    'webhook-format': { type: 'string', default: 'json' },
+    'webhook-min-severity': { type: 'string', default: 'medium' },
+    'email-to': { type: 'string' },
+    'email-min-severity': { type: 'string', default: 'high' },
+    'rate-limit': { type: 'string', default: '30' },
+    'metrics-port': { type: 'string' },
+    'metrics-file': { type: 'string' },
     quiet: { type: 'boolean', short: 'q', default: false },
     help: { type: 'boolean', short: 'h' },
   },
@@ -144,24 +173,149 @@ try {
   fail((err as Error).message);
 }
 
+// ---------------------------------------------------------------- alerting options
+const output = values.output;
+if (output !== 'alerts' && output !== 'detections') fail('--output must be alerts or detections');
+const severityArg = (value: string | undefined, name: string): Severity => {
+  if (!value || !isSeverity(value)) fail(`${name} must be low, medium, high or critical`);
+  return value;
+};
+let policy: AlertPolicy = POLICY_DEFAULTS;
+let grouping = GROUP_DEFAULTS;
+try {
+  policy = { cooldownSec: parseCooldowns(values.cooldown ?? ''), resolveAfterSec: parseDuration(values['resolve-after'] ?? '') };
+  grouping = { groupWaitSec: parseDuration(values['group-wait'] ?? ''), groupIntervalSec: parseDuration(values['group-interval'] ?? '') };
+} catch (err) {
+  fail((err as Error).message);
+}
+const rateLimit = Number(values['rate-limit']);
+if (!Number.isInteger(rateLimit) || rateLimit < 0) fail('--rate-limit must be a whole number (0 = unlimited)');
+const webhookFormat = values['webhook-format'];
+if (webhookFormat !== 'json' && webhookFormat !== 'slack') fail('--webhook-format must be json or slack');
+let metricsPort: number | null = null;
+if (values['metrics-port'] !== undefined) {
+  metricsPort = Number(values['metrics-port']);
+  if (!Number.isInteger(metricsPort) || metricsPort < 0 || metricsPort > 65535) fail('--metrics-port must be a port number');
+}
+
+const routes: Route[] = [];
+if (output === 'alerts' && !values.quiet) {
+  routes.push({ channel: stdoutChannel(writeStdout), minSeverity: 'low', ratePerMinute: 0 });
+}
+if (values.webhook) {
+  const secret = process.env['AUTHWATCH_WEBHOOK_SECRET'];
+  if (!secret && webhookFormat === 'json') process.stderr.write('warning: AUTHWATCH_WEBHOOK_SECRET is not set; webhook requests are unsigned\n');
+  try {
+    new URL(values.webhook);
+  } catch {
+    fail(`invalid --webhook URL: ${values.webhook}`);
+  }
+  routes.push({
+    channel: webhookChannel({ url: values.webhook, secret, format: webhookFormat }),
+    minSeverity: severityArg(values['webhook-min-severity'], '--webhook-min-severity'),
+    ratePerMinute: rateLimit,
+  });
+}
+if (values['email-to']) {
+  const smtpUrl = process.env['SMTP_URL'];
+  if (!smtpUrl) fail('--email-to needs SMTP_URL in the environment (e.g. smtp://localhost:1025 for Mailpit)');
+  routes.push({
+    channel: emailChannel({
+      smtpUrl,
+      from: process.env['ALERT_EMAIL_FROM'] ?? 'authwatch@localhost',
+      to: values['email-to'].split(',').map((a) => a.trim()).filter(Boolean),
+    }),
+    minSeverity: severityArg(values['email-min-severity'], '--email-min-severity'),
+    ratePerMinute: rateLimit,
+  });
+}
+
+const source = values.source ?? 'unknown';
+const metrics = new Metrics({ source, detectors, defaultMetrics: metricsPort !== null });
+let metricsServer: Awaited<ReturnType<Metrics['serve']>> | null = null;
+if (metricsPort !== null) {
+  try {
+    metricsServer = await metrics.serve(metricsPort);
+  } catch (err) {
+    fail(`cannot listen on --metrics-port ${metricsPort}: ${(err as Error).message}`);
+  }
+  const addr = metricsServer.address();
+  process.stderr.write(`metrics on http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : metricsPort}/metrics\n`);
+}
+
 const pool = values['dry-run'] ? null : createPool(connectionStringFromEnv());
 const events = pool ? new EventWriter(pool, { batchSize }) : null;
 const detections = pool ? new DetectionWriter(pool) : null;
+const notificationLog = pool ? new NotificationWriter(pool) : null;
+const alerts = new AlertManager(pool ? new PgAlertStore(pool) : new MemoryAlertStore(), policy);
+// Memory-only alert ids restart at 1 every run; prefix them so receivers never see a reused delivery id.
+const idPrefix = pool ? '' : `dry-${crypto.randomUUID().slice(0, 8)}-`;
+const dispatcher = new Dispatcher({
+  routes,
+  onResult: async (r) => {
+    metrics.delivery(r);
+    if (r.outcome === 'failed') process.stderr.write(`warning: ${r.channel} delivery failed after ${r.attempts} attempts: ${r.error}\n`);
+    if (r.channel !== 'stdout' && notificationLog) {
+      await notificationLog.write(r);
+      metrics.dbRows.inc({ table: 'alert_notifications' });
+    }
+  },
+});
 
+// Group wait 0 and interval 0 = every alert notifies on its own.
+const grouper = grouping.groupWaitSec > 0 || grouping.groupIntervalSec > 0 ? new NotificationGrouper(grouping) : null;
+let notifications = 0;
+const send = async (batch: (AlertMessage | GroupMessage)[]): Promise<void> => {
+  for (const m of batch) {
+    notifications += 1;
+    await dispatcher.dispatch(m);
+  }
+};
+
+let eventsCounted = 0;
 const started = performance.now();
 try {
   const stats = await runPipeline({
     lines: readLines(file),
     parser,
     detectors,
-    ...(events && { onEvent: (e) => events.write(e) }),
+    onLine: (result) => metrics.line(result),
+    onEvent: async (e) => {
+      metrics.event(e);
+      if (grouper) await send(grouper.tick(e.ts));
+      if (!events) return;
+      await events.write(e);
+      if (events.written !== eventsCounted) {
+        metrics.dbRows.inc({ table: 'events' }, events.written - eventsCounted);
+        eventsCounted = events.written;
+      }
+    },
     onDetection: async (d) => {
-      if (detections) await detections.write(d);
-      if (!values.quiet) await writeStdout(`${JSON.stringify(d)}\n`);
+      metrics.detection(d);
+      const decision = await alerts.process(d);
+      metrics.alertDecision(d.rule, decision.action);
+      if (detections) {
+        await detections.write(d, decision.alert.id);
+        metrics.dbRows.inc({ table: 'detections' });
+      }
+      if (output === 'detections' && !values.quiet) await writeStdout(`${JSON.stringify(d)}\n`);
+      if (decision.action === 'suppressed') return;
+      const message: AlertMessage = {
+        kind: 'alert',
+        reason: decision.action,
+        alert: decision.alert,
+        suppressedBefore: decision.suppressedBefore,
+        deliveryId: `${idPrefix}alert-${decision.alert.id}-${decision.alert.notifications}`,
+      };
+      await send(grouper ? grouper.add(message, d.ts) : [message]);
     },
   });
+  if (grouper) await send(grouper.flush());
   await events?.flush();
+  if (events && events.written !== eventsCounted) metrics.dbRows.inc({ table: 'events' }, events.written - eventsCounted);
+  await dispatcher.close();
   const elapsed = (performance.now() - started) / 1000;
+  if (values['metrics-file']) await metrics.writeFile(values['metrics-file']);
 
   const byRule = [...stats.detectionsByRule].map(([rule, n]) => `${rule}=${n}`).join(' ') || 'none';
   const state = [...stats.detectorState].map(([name, n]) => `${name}=${n} keys`).join(' ');
@@ -181,12 +335,20 @@ try {
         ? `  travel       > ${travel.maxKmh} km/h over >= ${travel.minDistanceKm} km, GeoIP ${values.geoip}`
         : '  travel       off (pass --geoip FILE.mmdb to enable)',
       `  state        ${state}`,
+      `  alerts       ${alerts.counts.opened} opened, ${alerts.counts.escalated} escalated, ${alerts.counts.reminder} reminders, ${alerts.counts.suppressed} suppressed (cooldown ${fmtCooldowns(policy)}, resolve after ${policy.resolveAfterSec}s)`,
+      `  grouping     ${grouper ? `by source IP, wait ${grouping.groupWaitSec}s, interval ${grouping.groupIntervalSec}s: ${notifications} notifications for ${alerts.counts.opened + alerts.counts.escalated + alerts.counts.reminder} alert updates` : 'off'}`,
+      `  notified     ${routes.map((r) => `${r.channel.name}>=${r.minSeverity}`).join(' ') || 'nowhere'}: ${dispatcher.totals.sent} sent, ${dispatcher.totals.failed} failed, ${dispatcher.totals.rate_limited} rate limited`,
       events && detections
-        ? `  stored       ${events.written} events in ${events.batches} COPY batches, ${detections.written} detections`
+        ? `  stored       ${events.written} events in ${events.batches} COPY batches, ${detections.written} detections, ${notificationLog?.written ?? 0} notification records`
         : '  stored       nothing (--dry-run)',
       '',
     ].join('\n'),
   );
 } finally {
   await pool?.end();
+  metricsServer?.close();
+}
+
+function fmtCooldowns(p: AlertPolicy): string {
+  return Object.entries(p.cooldownSec).map(([sev, sec]) => `${sev}=${sec}s`).join(',');
 }
